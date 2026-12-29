@@ -1,0 +1,22 @@
+# Python / env
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.DS_Store
+
+# Live SQLite database, WAL/SHM, and logs
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+data/*.sqlite-journal
+data/*.log
+
+# Large / noisy captures & screenshots
+data/screenshots/
+data/*.jsonl
+data/*.parquet
+
+# Keep small curated fixtures/samples if you add them explicitly
+!data/sample_*.jsonl
