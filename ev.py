@@ -124,7 +124,6 @@ def load_historical_benchmarks(
             continue
         outcome_up = 1 if last_cur >= last_tgt else 0
 
-        # Sample across all valid ticks (no fixed elapsed-second buckets)
         quoted = [x for x in items if x["up"] is not None and x["dn"] is not None]
         if not quoted:
             continue
@@ -245,6 +244,7 @@ def evaluate_ev(
     min_hist_n: int,
     min_hist_avg: float,
     require_hist_gate: bool,
+    pos_side: str = "NONE",
 ) -> dict[str, Any]:
     up_px = state["up_px"]
     down_px = state["down_px"]
@@ -263,7 +263,14 @@ def evaluate_ev(
             hist_ok = False
             hist_reason = f"HIST_AVG<{min_hist_avg:+.2f}"
 
-    def base_result(action: str, side: str, reason: str, conf: float = 0.0) -> dict[str, Any]:
+    def base_result(
+        action: str,
+        side: str,
+        reason: str,
+        conf: float = 0.0,
+        u_mid: float = 0.0,
+        d_mid: float = 0.0,
+    ) -> dict[str, Any]:
         return {
             "action": action,
             "side": side,
@@ -271,9 +278,12 @@ def evaluate_ev(
             "stake": 0.0,
             "confidence": conf,
             "ev_range": (0.0, 0.0, 0.0),
+            "u_mid": u_mid,
+            "d_mid": d_mid,
             "elapsed_s": elapsed_s,
             "gap_to_buy": None,
             "hist_ok": hist_ok,
+            "px": None,
         }
 
     if up_px is None or down_px is None:
@@ -355,7 +365,9 @@ def evaluate_ev(
         raw = bankroll * min(max_stake_frac, max(0.0, full_k * kelly_frac * confidence * hist_scale))
         return round(raw, 2)
 
-    if best_mid >= min_ev and price_ok and agree_ok and (hist_ok or not require_hist_gate):
+    effective_min_ev = min_ev + 0.03 if (pos_side in ("UP", "DOWN") and side == pos_side) else min_ev
+
+    if best_mid >= effective_min_ev and price_ok and agree_ok and (hist_ok or not require_hist_gate):
         action = f"BUY_{side}"
         stake = stake_for(best_q, best_px)
         reason = "OK" if hist_ok else "HIST_WARN"
@@ -363,7 +375,7 @@ def evaluate_ev(
         action = "PASS"
         stake = 0.0
         reasons = []
-        if best_mid < min_ev:
+        if best_mid < effective_min_ev:
             reasons.append("EV")
         if not price_ok:
             reasons.append(f"PX>{max_price:.2f}")
@@ -380,11 +392,55 @@ def evaluate_ev(
         "stake": stake,
         "confidence": confidence,
         "ev_range": (round(best_rng[0], 3), round(best_rng[1], 3), round(best_rng[2], 3)),
+        "u_mid": u_mid,
+        "d_mid": d_mid,
         "elapsed_s": elapsed_s,
         "gap_to_buy": gap_to_buy,
         "hist_ok": hist_ok,
         "px": best_px,
     }
+
+
+def evaluate_exit(
+    state: dict[str, Any],
+    pos_side: str,
+    pos_entry: float | None,
+    fee_rate: float,
+    slippage_min: float,
+    slippage_max: float,
+    tp_cents: float,
+    sl_cents: float,
+    exit_min_px: float,
+    u_mid: float,
+    d_mid: float,
+) -> dict[str, Any] | None:
+    if pos_side not in ("UP", "DOWN") or pos_entry is None:
+        return None
+    up_px, down_px = state["up_px"], state["down_px"]
+    elapsed_s = state["elapsed_s"] if state["elapsed_s"] is not None else 450.0
+    rem_s = max(0.0, 900.0 - elapsed_s)
+
+    held_px = up_px if pos_side == "UP" else down_px
+    opp_px = down_px if pos_side == "UP" else up_px
+    held_ev = u_mid if pos_side == "UP" else d_mid
+    opp_ev = d_mid if pos_side == "UP" else u_mid
+    if held_px is None or opp_px is None:
+        return {"action": "HOLD", "reason": "NO_QUOTES", "exit_px": None, "net_pnl_est": None}
+
+    slip_mid = 0.5 * (slippage_min + slippage_max)
+    exit_px = max(0.01, held_px - slip_mid)
+    net_pnl_est = (exit_px * (1.0 - fee_rate)) - pos_entry
+
+    if (held_px - pos_entry) >= tp_cents or (rem_s <= 90.0 and held_px >= 0.85 and net_pnl_est > 0):
+        return {"action": f"SELL_{pos_side}", "reason": "TAKE_PROFIT", "exit_px": exit_px, "net_pnl_est": net_pnl_est}
+
+    if (opp_ev - held_ev) >= 0.05 and held_px >= exit_min_px:
+        return {"action": f"SELL_{pos_side}", "reason": "EV_FLIP", "exit_px": exit_px, "net_pnl_est": net_pnl_est}
+
+    if (pos_entry - held_px) >= sl_cents and held_px >= exit_min_px and rem_s > 45.0:
+        return {"action": f"SELL_{pos_side}", "reason": "STOP_LOSS", "exit_px": exit_px, "net_pnl_est": net_pnl_est}
+
+    return {"action": "HOLD", "reason": "KEEP", "exit_px": exit_px, "net_pnl_est": net_pnl_est}
 
 
 def format_hist(hist: dict[str, float]) -> str:
@@ -394,7 +450,7 @@ def format_hist(hist: dict[str, float]) -> str:
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Continuous-time EV daemon for $50 bankroll (no checkpoint gating)")
+    p = argparse.ArgumentParser(description="Continuous-time EV + exit daemon for $50 bankroll")
     p.add_argument("--db", type=Path, default=Path("data/robinhood_ui.sqlite"))
     p.add_argument("--target", type=float, default=None)
     p.add_argument("--poll-s", type=float, default=1.5)
@@ -411,6 +467,12 @@ def main() -> None:
     p.add_argument("--min-hist-n", type=int, default=12)
     p.add_argument("--min-hist-avg", type=float, default=-0.05)
     p.add_argument("--require-hist-gate", action="store_true")
+    p.add_argument("--pos-side", choices=["NONE", "UP", "DOWN"], default="NONE")
+    p.add_argument("--pos-entry", type=float, default=None)
+    p.add_argument("--pos-stake", type=float, default=0.0)
+    p.add_argument("--tp-cents", type=float, default=0.22)
+    p.add_argument("--sl-cents", type=float, default=0.14)
+    p.add_argument("--exit-min-px", type=float, default=0.12)
     p.add_argument("--no-color", action="store_true")
     p.add_argument("--show-pass-changes", action="store_true")
     p.add_argument("--heartbeat-s", type=float, default=10.0)
@@ -448,7 +510,22 @@ def main() -> None:
                     min_hist_n=args.min_hist_n,
                     min_hist_avg=args.min_hist_avg,
                     require_hist_gate=args.require_hist_gate,
+                    pos_side=args.pos_side,
                 )
+                exit_sig = evaluate_exit(
+                    state,
+                    pos_side=args.pos_side,
+                    pos_entry=args.pos_entry,
+                    fee_rate=args.fee_rate,
+                    slippage_min=args.slippage_min,
+                    slippage_max=args.slippage_max,
+                    tp_cents=args.tp_cents,
+                    sl_cents=args.sl_cents,
+                    exit_min_px=args.exit_min_px,
+                    u_mid=ev["u_mid"],
+                    d_mid=ev["d_mid"],
+                )
+
                 action = ev["action"]
                 lo, mid, hi = ev["ev_range"]
                 sure = (
@@ -457,9 +534,13 @@ def main() -> None:
                     and mid >= args.min_ev
                     and ev["hist_ok"]
                 )
+                exit_action = exit_sig["action"] if exit_sig else "NONE"
+                exit_reason = exit_sig["reason"] if exit_sig else ""
                 sig = (
                     state["window_label"],
                     action,
+                    exit_action,
+                    exit_reason,
                     ev["side"],
                     ev["reason"],
                     sure,
@@ -470,7 +551,9 @@ def main() -> None:
                 now = time.time()
 
                 should_print = False
-                if action in ("BUY_UP", "BUY_DOWN") and sig != last_sig:
+                if exit_action.startswith("SELL_") and sig != last_sig:
+                    should_print = True
+                elif action in ("BUY_UP", "BUY_DOWN") and sig != last_sig:
                     should_print = True
                 elif args.show_pass_changes and action == "PASS" and sig != last_sig:
                     should_print = True
@@ -485,13 +568,26 @@ def main() -> None:
                     gap = ev["gap_to_buy"]
                     gap_str = "0.000 (READY)" if gap == 0.0 else (f"+{gap:.3f} EV" if gap is not None else "n/a")
                     px_str = f"{ev['px']:.2f}" if ev.get("px") is not None else "n/a"
+
+                    pos_str = ""
+                    if exit_sig is not None:
+                        ex_px = f"{exit_sig['exit_px']:.2f}" if exit_sig["exit_px"] is not None else "n/a"
+                        pnl_est = (
+                            f"{exit_sig['net_pnl_est']:+.2f}"
+                            if exit_sig["net_pnl_est"] is not None
+                            else "n/a"
+                        )
+                        pos_str = f" | pos={args.pos_side}@{args.pos_entry} -> {exit_action}({exit_reason}) px={ex_px} pnl~{pnl_est}"
+
                     line = (
                         f"{label} lean={ev['side']} px={px_str} ${ev['stake']:.2f} "
                         f"EV=[{lo:+.3f},{mid:+.3f},{hi:+.3f}] to_buy={gap_str} "
-                        f"conf={ev['confidence']} reason={ev['reason']} cd={state['countdown']} | {hist_str}"
+                        f"conf={ev['confidence']} reason={ev['reason']} cd={state['countdown']}{pos_str} | {hist_str}"
                     )
                     if use_color:
-                        if ev["reason"].startswith("STALE") or ev["reason"] == "NO_QUOTES":
+                        if exit_action.startswith("SELL_"):
+                            color = ANSI["cyan"] + ANSI["bold"]
+                        elif ev["reason"].startswith("STALE") or ev["reason"] == "NO_QUOTES":
                             color = ANSI["red"] + ANSI["bold"]
                         elif sure:
                             color = ANSI["green"] + ANSI["bold"]
